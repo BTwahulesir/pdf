@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PDF Editor – Biometutorial</title>
+<style>
+  :root { --g1:#004d40; --g2:#00796b; --g3:#e0f2f1; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:Arial, sans-serif; background:#eef3f3; color:#222; }
+  header { background:var(--g1); color:#fff; padding:.6rem 1rem; display:flex; align-items:center; gap:.8rem; flex-wrap:wrap; position:sticky; top:0; z-index:20; }
+  header h1 { font-size:1.15rem; margin:0 .6rem 0 0; }
+  .bar { display:flex; gap:.35rem; flex-wrap:wrap; align-items:center; }
+  .bar button, .bar label.btn { background:var(--g2); color:#fff; border:none; border-radius:5px; padding:.45rem .7rem; font-size:.9rem; cursor:pointer; }
+  .bar button.tool { background:#26a69a; }
+  .bar button.on { background:#f9a825; color:#000; }
+  .bar button:disabled { opacity:.4; cursor:default; }
+  .bar input[type=color] { width:34px; height:30px; border:none; padding:0; background:none; }
+  .bar select { padding:.35rem; border-radius:4px; }
+  .bar .save { background:#ef6c00; font-weight:bold; }
+  #drop { max-width:720px; margin:3rem auto; padding:3rem 1rem; border:3px dashed #80cbc4; border-radius:12px; text-align:center; background:#fff; color:#555; }
+  #drop.hover { background:var(--g3); }
+  #pages { display:flex; flex-direction:column; align-items:center; gap:1.2rem; padding:1.2rem .5rem 4rem; }
+  .page { background:#fff; box-shadow:0 3px 12px rgba(0,0,0,.18); }
+  .pctl { display:flex; justify-content:space-between; align-items:center; font-size:.85rem; color:#555; margin-bottom:.3rem; }
+  .pctl button { border:1px solid #bbb; background:#fff; border-radius:4px; cursor:pointer; padding:.15rem .5rem; margin-left:.2rem; }
+  .sheet { position:relative; }
+  .sheet canvas { display:block; }
+  .ov { position:absolute; inset:0; }
+  .ann { position:absolute; }
+  .ann.sel { outline:2px dashed #1e88e5; }
+  .ann.text { white-space:pre; line-height:1.15; font-family:Helvetica, Arial, sans-serif; min-width:8px; cursor:move; }
+  .ann.text[contenteditable=true] { cursor:text; outline:1px dotted #1e88e5; background:rgba(255,255,255,.4); }
+  .ann.text:empty::before { content:"Type here"; color:#999; }
+  .ann.text:empty { min-height:1em; }
+  .ann img { width:100%; height:100%; display:block; pointer-events:none; }
+  .ann svg { overflow:visible; position:absolute; left:0; top:0; pointer-events:none; }
+  .hint { font-size:.85rem; color:#cde; }
+  #status { position:fixed; bottom:12px; left:50%; transform:translateX(-50%); background:#333; color:#fff; padding:.5rem 1rem; border-radius:6px; display:none; z-index:30; }
+</style>
+</head>
+<body>
+<header>
+  <h1>📄 PDF Editor</h1>
+  <div class="bar">
+    <label class="btn">📂 Open / Add<input type="file" id="fileIn" accept="application/pdf,image/png,image/jpeg" multiple hidden></label>
+    <button class="tool on" data-tool="select" title="Move or delete items">🖱 Select</button>
+    <button class="tool" data-tool="text" title="Click on the page to type">T Text</button>
+    <button class="tool" data-tool="highlight" title="Drag to highlight">🖍 Highlight</button>
+    <button class="tool" data-tool="whiteout" title="Drag to cover / erase">⬜ Whiteout</button>
+    <button class="tool" data-tool="rect" title="Drag to draw a box">▭ Box</button>
+    <button class="tool" data-tool="pen" title="Draw freehand / sign">✍ Pen</button>
+    <label class="btn" title="Choose an image, then click on a page">🖼 Image<input type="file" id="imgIn" accept="image/png,image/jpeg" hidden></label>
+    <input type="color" id="color" value="#d32f2f" title="Colour">
+    <select id="fsize" title="Text size"><option>10</option><option>12</option><option selected>16</option><option>20</option><option>28</option><option>40</option></select>
+    <button id="undo" title="Undo last item">↶ Undo</button>
+    <button id="del" title="Delete selected item">🗑 Delete</button>
+    <button class="save" id="save" disabled>⬇ Download PDF</button>
+  </div>
+  <span class="hint" id="hint">Open a PDF (or JPG/PNG images) to start. Add more files to merge them.</span>
+</header>
+
+<div id="drop">
+  <h2 style="color:#00796b">Drop PDF or images here</h2>
+  <p>Edit text on top of pages, highlight, whiteout, draw, sign, add images,<br>rotate / reorder / delete pages, merge PDFs and convert images to PDF.</p>
+  <p><b>Private:</b> your files never leave your device – everything runs in the browser.</p>
+</div>
+<div id="pages"></div>
+<div id="status"></div>
+
+<script src="vendor/pdf-lib.min.js"></script>
+<script type="module">
+import * as pdfjsLib from "./vendor/pdf.min.mjs";
+pdfjsLib.GlobalWorkerOptions.workerSrc = "./vendor/pdf.worker.min.mjs";
+const { PDFDocument, rgb, degrees, StandardFonts } = PDFLib;
+
+/* ---------- state ----------
+ sources[i] = {kind:'pdf', bytes, js (pdf.js doc)} | {kind:'img', bytes, type, w, h, url}
+ pages[k]   = {src, idx, W, H, ox, oy, rot0, rot, anns:[...]}  (W,H = unrotated size in points)
+ annotation coordinates are stored in DISPLAY points (top-left origin) of the rotated page. */
+const sources = [], pages = [];
+let tool = "select", selected = null, pendingImg = null, history = [];
+const $ = s => document.querySelector(s);
+const pagesEl = $("#pages");
+
+function status(msg, ms = 2200) { const s = $("#status"); s.textContent = msg; s.style.display = "block"; clearTimeout(status.t); if (ms) status.t = setTimeout(() => s.style.display = "none", ms); }
+function hexRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255]; }
+const totRot = p => ((p.rot0 + p.rot) % 360 + 360) % 360;
+const dispSize = p => totRot(p) % 180 ? [p.H, p.W] : [p.W, p.H];
+
+/* ---------- loading files ---------- */
+async function addFiles(files) {
+  for (const f of files) {
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    try {
+      if (f.type === "application/pdf" || /\.pdf$/i.test(f.name)) {
+        const js = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+        const lib = await PDFDocument.load(bytes, { ignoreEncryption: true });
+        const si = sources.push({ kind: "pdf", bytes, js, lib }) - 1;
+        lib.getPages().forEach((pg, idx) => {
+          const mb = pg.getMediaBox();
+          pages.push({ src: si, idx, W: mb.width, H: mb.height, ox: mb.x, oy: mb.y, rot0: pg.getRotation().angle || 0, rot: 0, anns: [] });
+        });
+      } else if (/^image\/(png|jpeg)$/.test(f.type)) {
+        const url = URL.createObjectURL(f);
+        const im = await loadImg(url);
+        // fit image on an A4-width page (595 pt) keeping aspect ratio
+        const W = 595, H = Math.round(595 * im.naturalHeight / im.naturalWidth);
+        const si = sources.push({ kind: "img", bytes, type: f.type, url, im }) - 1;
+        pages.push({ src: si, idx: 0, W, H, ox: 0, oy: 0, rot0: 0, rot: 0, anns: [] });
+      } else status("Skipped " + f.name + " (only PDF, JPG, PNG)");
+    } catch (e) { console.error(e); status("Could not open " + f.name + ": " + e.message, 5000); }
+  }
+  $("#drop").style.display = pages.length ? "none" : "";
+  $("#save").disabled = !pages.length;
+  $("#hint").textContent = pages.length + " page(s). Pick a tool, then click or drag on a page.";
+  renderAll();
+}
+function loadImg(url) { return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; }); }
+
+/* ---------- rendering ---------- */
+function scaleFor(p) { const [dw] = dispSize(p); return Math.min(900, window.innerWidth - 30) / dw; }
+
+async function renderAll() {
+  pagesEl.innerHTML = "";
+  for (let k = 0; k < pages.length; k++) {
+    const p = pages[k], s = scaleFor(p), [dw, dh] = dispSize(p);
+    const wrap = document.createElement("div");
+    wrap.innerHTML = `<div class="pctl"><span>Page ${k + 1} / ${pages.length}</span><span>
+      <button data-a="up" title="Move up">↑</button><button data-a="down" title="Move down">↓</button>
+      <button data-a="rot" title="Rotate 90°">⟳</button><button data-a="dup" title="Duplicate">⧉</button>
+      <button data-a="blank" title="Insert blank page after">＋</button><button data-a="rm" title="Delete page">✕</button></span></div>`;
+    const sheet = document.createElement("div"); sheet.className = "sheet page";
+    sheet.style.width = dw * s + "px"; sheet.style.height = dh * s + "px";
+    const cv = document.createElement("canvas"), dpr = window.devicePixelRatio || 1;
+    cv.width = dw * s * dpr; cv.height = dh * s * dpr; cv.style.width = dw * s + "px"; cv.style.height = dh * s + "px";
+    const ov = document.createElement("div"); ov.className = "ov";
+    sheet.append(cv, ov); wrap.append(sheet); pagesEl.append(wrap);
+    wrap.querySelectorAll(".pctl button").forEach(b => b.onclick = () => pageAction(k, b.dataset.a));
+    p.ov = ov; p.s = s;
+    drawAnns(p);
+    attachPointer(p, ov);
+    const ctx = cv.getContext("2d"); ctx.scale(dpr, dpr);
+    const src = sources[p.src];
+    if (src === undefined) { ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, dw * s, dh * s); continue; } // blank page
+    if (src.kind === "pdf") {
+      const pg = await src.js.getPage(p.idx + 1);
+      await pg.render({ canvasContext: ctx, viewport: pg.getViewport({ scale: s, rotation: totRot(p) }) }).promise;
+    } else {
+      ctx.save(); ctx.translate(dw * s / 2, dh * s / 2); ctx.rotate(totRot(p) * Math.PI / 180);
+      ctx.drawImage(src.im, -p.W * s / 2, -p.H * s / 2, p.W * s, p.H * s); ctx.restore();
+    }
+  }
+}
+
+function pageAction(k, a) {
+  const p = pages[k];
+  if (a === "up" && k > 0) [pages[k - 1], pages[k]] = [pages[k], pages[k - 1]];
+  else if (a === "down" && k < pages.length - 1) [pages[k + 1], pages[k]] = [pages[k], pages[k + 1]];
+  else if (a === "rot") {
+    if (p.anns.length && !confirm("Rotating removes the items you added on this page. Continue?")) return;
+    p.anns = []; p.rot = (p.rot + 90) % 360;
+  }
+  else if (a === "dup") pages.splice(k + 1, 0, { ...p, anns: p.anns.map(x => structuredClone({ ...x, el: undefined })) });
+  else if (a === "blank") pages.splice(k + 1, 0, { src: -1, idx: 0, W: 595.28, H: 841.89, ox: 0, oy: 0, rot0: 0, rot: 0, anns: [] });
+  else if (a === "rm") { if (!confirm("Delete page " + (k + 1) + "?")) return; pages.splice(k, 1); }
+  else return;
+  selected = null;
+  $("#save").disabled = !pages.length;
+  if (!pages.length) $("#drop").style.display = "";
+  renderAll();
+}
+
+/* ---------- annotations (display points) ----------
+ text:{type,x,y,size,color,text}  box-like:{type,x,y,w,h,color}  pen:{type,pts:[[x,y]..],color,width}  image:{type,x,y,w,h,img(src index)} */
+function drawAnns(p) {
+  p.ov.innerHTML = "";
+  p.anns.forEach(a => p.ov.append(annEl(p, a)));
+}
+function annEl(p, a) {
+  const s = p.s, d = document.createElement("div"); d.className = "ann " + a.type; a.el = d; d.ann = a;
+  if (a.type === "text") {
+    d.textContent = a.text; d.style.left = a.x * s + "px"; d.style.top = a.y * s + "px";
+    d.style.fontSize = a.size * s + "px"; d.style.color = a.color;
+    d.ondblclick = () => editText(p, a);
+  } else if (a.type === "pen") {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("width", 1); svg.setAttribute("height", 1);
+    svg.innerHTML = `<polyline fill="none" stroke="${a.color}" stroke-width="${a.width * s}" stroke-linecap="round" stroke-linejoin="round" points="${a.pts.map(q => q[0] * s + "," + q[1] * s).join(" ")}"/>`;
+    d.style.left = 0; d.style.top = 0; d.append(svg);
+  } else {
+    d.style.left = a.x * s + "px"; d.style.top = a.y * s + "px"; d.style.width = a.w * s + "px"; d.style.height = a.h * s + "px";
+    if (a.type === "highlight") d.style.background = a.color + "66";
+    if (a.type === "whiteout") d.style.background = "#fff";
+    if (a.type === "rect") d.style.border = Math.max(1, 2 * s) + "px solid " + a.color;
+    if (a.type === "image") { const im = new Image(); im.src = sources[a.img].url; d.append(im); }
+  }
+  if (a === selected) d.classList.add("sel");
+  return d;
+}
+function editText(p, a) {
+  const d = a.el; d.contentEditable = "true";
+  d.focus(); document.getSelection().selectAllChildren(d);
+  d.onblur = () => {
+    d.contentEditable = "false"; a.text = d.innerText.replace(/\n$/, "");
+    if (!a.text.trim()) { p.anns.splice(p.anns.indexOf(a), 1); d.remove(); }
+  };
+  d.onkeydown = e => { if (e.key === "Escape") d.blur(); e.stopPropagation(); };
+}
+function select(a) { if (selected && selected.el) selected.el.classList.remove("sel"); selected = a; if (a && a.el) a.el.classList.add("sel"); }
+
+function attachPointer(p, ov) {
+  let start = null, cur = null, moving = null;
+  const pt = e => { const r = ov.getBoundingClientRect(); return [(e.clientX - r.left) / p.s, (e.clientY - r.top) / p.s]; };
+  ov.onpointerdown = e => {
+    if (e.target.isContentEditable) return;
+    const [x, y] = pt(e), color = $("#color").value;
+    if (pendingImg !== null) {
+      const src = sources[pendingImg], [dw] = dispSize(p), w = dw * 0.35, h = w * src.im.naturalHeight / src.im.naturalWidth;
+      add(p, { type: "image", x, y, w, h, img: pendingImg }); pendingImg = null; setTool("select"); return;
+    }
+    if (tool === "select") {
+      const a = e.target.closest(".ann") ? e.target.closest(".ann").ann : null;
+      select(a); if (a && a.type !== "pen") { moving = { a, x, y, ax: a.x, ay: a.y }; ov.setPointerCapture(e.pointerId); }
+      return;
+    }
+    if (tool === "text") {
+      e.preventDefault(); // keep focus in the new text box
+      const a = { type: "text", x, y: y - +$("#fsize").value * 0.6, size: +$("#fsize").value, color, text: "" };
+      add(p, a); editText(p, a); setTool("select"); select(a); return;
+    }
+    ov.setPointerCapture(e.pointerId);
+    start = [x, y];
+    cur = tool === "pen" ? { type: "pen", pts: [[x, y]], color, width: 2 } : { type: tool, x, y, w: 0, h: 0, color: tool === "highlight" ? "#ffeb3b" : color };
+    p.anns.push(cur); ov.append(annEl(p, cur));
+  };
+  ov.onpointermove = e => {
+    const [x, y] = pt(e);
+    if (moving) { moving.a.x = moving.ax + x - moving.x; moving.a.y = moving.ay + y - moving.y; moving.a.el.style.left = moving.a.x * p.s + "px"; moving.a.el.style.top = moving.a.y * p.s + "px"; return; }
+    if (!cur) return;
+    if (cur.type === "pen") cur.pts.push([x, y]);
+    else { cur.x = Math.min(x, start[0]); cur.y = Math.min(y, start[1]); cur.w = Math.abs(x - start[0]); cur.h = Math.abs(y - start[1]); }
+    const old = cur.el; old.replaceWith(annEl(p, cur));
+  };
+  ov.onpointerup = () => {
+    moving = null;
+    if (!cur) return;
+    if (cur.type !== "pen" && (cur.w < 3 || cur.h < 3)) { p.anns.pop(); cur.el.remove(); }
+    else history.push(p);
+    cur = null;
+  };
+}
+function add(p, a) { p.anns.push(a); p.ov.append(annEl(p, a)); history.push(p); }
+
+/* ---------- toolbar ---------- */
+function setTool(t) { tool = t; document.querySelectorAll(".tool").forEach(b => b.classList.toggle("on", b.dataset.tool === t)); document.body.style.cursor = ""; }
+document.querySelectorAll(".tool").forEach(b => b.onclick = () => setTool(b.dataset.tool));
+$("#fileIn").onchange = e => { addFiles([...e.target.files]); e.target.value = ""; };
+$("#imgIn").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f || !pages.length) return status("Open a PDF first");
+  const url = URL.createObjectURL(f), im = await loadImg(url);
+  pendingImg = sources.push({ kind: "img", bytes: new Uint8Array(await f.arrayBuffer()), type: f.type, url, im, stamp: true }) - 1;
+  status("Now click on a page where the image should go", 4000);
+};
+function delSel() { if (!selected) return; pages.forEach(p => { const i = p.anns.indexOf(selected); if (i >= 0) p.anns.splice(i, 1); }); selected.el && selected.el.remove(); selected = null; }
+$("#del").onclick = delSel;
+$("#undo").onclick = () => { while (history.length) { const p = history.pop(); if (p.anns.length && pages.includes(p)) { const a = p.anns.pop(); a.el && a.el.remove(); return; } } status("Nothing to undo"); };
+document.addEventListener("keydown", e => { if ((e.key === "Delete" || e.key === "Backspace") && selected && !e.target.isContentEditable) { e.preventDefault(); delSel(); } });
+const drop = $("#drop");
+document.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("hover"); });
+document.addEventListener("dragleave", () => drop.classList.remove("hover"));
+document.addEventListener("drop", e => { e.preventDefault(); drop.classList.remove("hover"); addFiles([...e.dataTransfer.files]); });
+drop.onclick = () => $("#fileIn").click();
+let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(renderAll, 300); });
+
+/* ---------- saving ----------
+ Display point (dx,dy, top-left origin) -> unrotated PDF point for total rotation T (clockwise). */
+function toPdf(p, dx, dy) {
+  const T = totRot(p), W = p.W, H = p.H; let x, y;
+  if (T === 0) { x = dx; y = H - dy; } else if (T === 90) { x = dy; y = dx; }
+  else if (T === 180) { x = W - dx; y = dy; } else { x = W - dy; y = H - dx; }
+  return [x + p.ox, y + p.oy];
+}
+$("#save").onclick = async () => {
+  try {
+    status("Building PDF…", 0);
+    const out = await PDFDocument.create(), font = await out.embedFont(StandardFonts.Helvetica), imgCache = {};
+    const embedImg = async i => imgCache[i] || (imgCache[i] = sources[i].type === "image/png" ? out.embedPng(sources[i].bytes) : out.embedJpg(sources[i].bytes));
+    for (const p of pages) {
+      const src = sources[p.src]; let pg;
+      if (src && src.kind === "pdf") { [pg] = await out.copyPages(src.lib, [p.idx]); out.addPage(pg); }
+      else { pg = out.addPage([p.W, p.H]); if (src) pg.drawImage(await embedImg(p.src), { x: 0, y: 0, width: p.W, height: p.H }); }
+      const T = totRot(p); pg.setRotation(degrees(T));
+      for (const a of p.anns) {
+        const c = a.color ? rgb(...hexRgb(a.color)) : rgb(0, 0, 0);
+        if (a.type === "text") {
+          a.text.split("\n").forEach((line, i) => {
+            const [x, y] = toPdf(p, a.x, a.y + a.size * (0.9 + i * 1.15));
+            if (line) pg.drawText(line.replace(/[^\x20-\x7E\xA0-\xFF]/g, "?"), { x, y, size: a.size, font, color: c, rotate: degrees(T) });
+          });
+        } else if (a.type === "pen") {
+          for (let i = 1; i < a.pts.length; i++) pg.drawLine({ start: xy(toPdf(p, ...a.pts[i - 1])), end: xy(toPdf(p, ...a.pts[i])), thickness: a.width, color: c, lineCap: 1 });
+        } else {
+          const [x, y] = toPdf(p, a.x, a.y + a.h), o = { x, y, width: a.w, height: a.h, rotate: degrees(T) };
+          if (a.type === "highlight") pg.drawRectangle({ ...o, color: rgb(1, 0.92, 0.23), opacity: 0.4 });
+          if (a.type === "whiteout") pg.drawRectangle({ ...o, color: rgb(1, 1, 1) });
+          if (a.type === "rect") pg.drawRectangle({ ...o, borderColor: c, borderWidth: 2 });
+          if (a.type === "image") pg.drawImage(await embedImg(a.img), o);
+        }
+      }
+    }
+    const bytes = await out.save(), url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+    const link = document.createElement("a"); link.href = url; link.download = "edited.pdf"; link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    status("Downloaded edited.pdf (" + pages.length + " pages)");
+  } catch (e) { console.error(e); status("Save failed: " + e.message, 6000); }
+};
+const xy = ([x, y]) => ({ x, y });
+window.__pdfEditor = { addFiles, pages, sources, setTool, toPdf }; // used by automated tests
+</script>
+</body>
+</html>
